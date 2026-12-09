@@ -40,6 +40,17 @@ fn real(n: f64) -> Object {
 fn op(name: &str, operands: Vec<Object>) -> Operation {
     Operation::new(name, operands)
 }
+/// PDF row-vector matrix product: apply `a`, then `b`.
+fn concat(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
 
 pub(super) fn contents(
     document: &lopdf::Document,
@@ -159,6 +170,26 @@ impl PdfDocument {
         overlays: &[(TextOverlay, u16)],
         font_bytes: &[u8],
     ) -> Result<()> {
+        let overlays: Vec<_> = overlays
+            .iter()
+            .map(|(overlay, rotation)| (overlay.clone(), *rotation, 0.0))
+            .collect();
+        self.add_styled_text_overlay_batch(&overlays, font_bytes, None)
+    }
+    /// Like [`Self::add_text_overlay_batch`], with an extra counter-clockwise
+    /// angle (degrees, as viewed) about each box centre and an optional
+    /// constant fill/stroke opacity shared by the whole batch.
+    pub(super) fn add_styled_text_overlay_batch(
+        &mut self,
+        overlays: &[(TextOverlay, u16, f64)],
+        font_bytes: &[u8],
+        opacity: Option<f64>,
+    ) -> Result<()> {
+        if let Some(alpha) = opacity
+            && (!alpha.is_finite() || alpha <= 0.0 || alpha > 1.0)
+        {
+            return Err(Error::Invalid("overlay opacity must be in (0, 1]"));
+        }
         let info = self.info()?;
         if self.encrypted_input || info.signature_fields != 0 {
             return Err(Error::Refused(
@@ -183,11 +214,15 @@ impl PdfDocument {
         let mut plans = Vec::with_capacity(overlays.len());
         let mut seen = BTreeSet::new();
         let mut stream_bytes = 0usize;
-        for (overlay, rotation) in overlays {
+        for (overlay, rotation, angle) in overlays {
             if !seen.insert(overlay.page) {
                 return Err(Error::Invalid("overlay batch contains duplicate pages"));
             }
-            let plan = self.plan_text_overlay(overlay, *rotation, &info, &mut font, &mut budget)?;
+            let mut plan =
+                self.plan_text_overlay(overlay, *rotation, *angle, &info, &mut font, &mut budget)?;
+            if opacity.is_some() {
+                plan.encoded.splice(0..0, b"/OverlayAlpha gs\n".iter().copied());
+            }
             stream_bytes = stream_bytes
                 .checked_add(plan.encoded.len())
                 .ok_or(Error::Limit("overlay batch stream budget"))?;
@@ -200,8 +235,17 @@ impl PdfDocument {
         let mut candidate = self.document.clone();
         crate::require_pdf_1_4(&mut candidate);
         let font_id = font.embed(&mut candidate, existing)?;
+        let alpha_state = opacity.map(|alpha| {
+            candidate.add_object(
+                dictionary! {"Type"=>"ExtGState","ca"=>real(alpha),"CA"=>real(alpha)},
+            )
+        });
         for mut plan in plans {
-            let form = candidate.add_object(Stream::new(dictionary!{"Type"=>"XObject","Subtype"=>"Form","FormType"=>1,"BBox"=>vec![real(0.0),real(0.0),real(plan.width),real(plan.height)],"Resources"=>dictionary!{"Font"=>dictionary!{"OverlayFont"=>font_id}}}, plan.encoded));
+            let mut form_resources = dictionary! {"Font"=>dictionary!{"OverlayFont"=>font_id}};
+            if let Some(state) = alpha_state {
+                form_resources.set("ExtGState", dictionary! {"OverlayAlpha"=>state});
+            }
+            let form = candidate.add_object(Stream::new(dictionary!{"Type"=>"XObject","Subtype"=>"Form","FormType"=>1,"BBox"=>vec![real(0.0),real(0.0),real(plan.width),real(plan.height)],"Resources"=>form_resources}, plan.encoded));
             plan.xobjects.set(plan.name.clone(), form);
             plan.resources.set("XObject", plan.xobjects);
             let prefix = candidate.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
@@ -238,6 +282,7 @@ impl PdfDocument {
         &self,
         overlay: &TextOverlay,
         rotation: u16,
+        angle: f64,
         info: &crate::DocumentInfo,
         font: &mut FontPlan<'_>,
         budget: &mut Budget,
@@ -271,14 +316,32 @@ impl PdfDocument {
         {
             return Err(Error::Invalid("overlay rectangle is invalid"));
         }
+        if !angle.is_finite() || angle.abs() > 360.0 {
+            return Err(Error::Invalid("overlay angle is invalid"));
+        }
         let page_id = self.pages[overlay.page as usize - 1];
         let page = &info.pages[overlay.page as usize - 1];
+        // An angled box is checked by its rotated corners; an upright box keeps
+        // the exact rectangle comparison.
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let corners = if angle == 0.0 {
+            [(x0, y0), (x1, y1), (x0, y1), (x1, y0)]
+        } else {
+            // Quarter page turns preserve orientation, so a counter-clockwise
+            // angle as viewed is the same angle in user space.
+            let (sin, cos) = angle.to_radians().sin_cos();
+            [(x0, y0), (x1, y1), (x0, y1), (x1, y0)].map(|(x, y)| {
+                let (dx, dy) = (x - cx, y - cy);
+                (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+            })
+        };
         for bounds in [page.media_box, page.crop_box] {
-            if x0 < f64::from(bounds[0])
-                || y0 < f64::from(bounds[1])
-                || x1 > f64::from(bounds[2])
-                || y1 > f64::from(bounds[3])
-            {
+            if corners.iter().any(|&(x, y)| {
+                x < f64::from(bounds[0])
+                    || y < f64::from(bounds[1])
+                    || x > f64::from(bounds[2])
+                    || y > f64::from(bounds[3])
+            }) {
                 return Err(Error::Refused(
                     "overlay rectangle must be within the visible page",
                 ));
@@ -440,12 +503,27 @@ impl PdfDocument {
         if encoded.len() > crate::MAX_STREAM_BYTES {
             return Err(Error::Limit("text overlay stream exceeds 32 MiB"));
         }
-        let matrix = match rotation {
+        let mut matrix = match rotation {
             0 => [1.0, 0.0, 0.0, 1.0, x0, y0],
             90 => [0.0, 1.0, -1.0, 0.0, x1, y0],
             180 => [-1.0, 0.0, 0.0, -1.0, x1, y1],
             _ => [0.0, -1.0, 1.0, 0.0, x0, y1],
         };
+        if angle != 0.0 {
+            // Rotate in form space about the box centre, then apply the
+            // page-turn placement: row-vector order T(-c) R T(c) M.
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let (hw, hh) = (width / 2.0, height / 2.0);
+            let about_centre = [
+                cos,
+                sin,
+                -sin,
+                cos,
+                hw - hw * cos + hh * sin,
+                hh - hw * sin - hh * cos,
+            ];
+            matrix = concat(about_centre, matrix);
+        }
         Ok(OverlayPlan {
             page_id,
             ids,

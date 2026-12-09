@@ -25,6 +25,8 @@ mod overlay;
 pub use numbering::{NumberPosition, PageNumbering};
 pub use overlay::{TextAlignment, TextOverlay};
 mod vector;
+mod watermark;
+pub use watermark::Watermark;
 pub use vector::{MAX_VECTOR_POINTS, MAX_VECTOR_STROKES, VectorOverlay, VectorShape, VectorStroke};
 mod choice;
 pub use choice::{ChoiceChange, ChoiceField, ChoiceOption};

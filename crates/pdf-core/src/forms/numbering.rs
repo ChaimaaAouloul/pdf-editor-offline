@@ -51,50 +51,21 @@ impl PdfDocument {
         let info = self.info()?;
         let mut overlays = Vec::with_capacity(pages.len());
         for (index, page) in pages.into_iter().enumerate() {
-            let p = &info.pages[page as usize - 1];
-            let [l, b, r, t] = [
-                p.media_box[0].max(p.crop_box[0]),
-                p.media_box[1].max(p.crop_box[1]),
-                p.media_box[2].min(p.crop_box[2]),
-                p.media_box[3].min(p.crop_box[3]),
-            ]
-            .map(f64::from);
-            let (w, h) = (r - l, t - b);
-            let rotation = p.rotation.rem_euclid(360);
-            if !matches!(rotation, 0 | 90 | 180 | 270) {
-                return Err(Error::Refused(
-                    "numbering requires quarter-turn page rotation",
-                ));
-            }
-            let (view_w, view_h) = if matches!(rotation, 90 | 270) {
-                (h, w)
-            } else {
-                (w, h)
-            };
+            let view = ViewedPage::new(&info.pages[page as usize - 1], "numbering")?;
             let x0 = numbering.margin;
-            let x1 = view_w - numbering.margin;
+            let x1 = view.width - numbering.margin;
             let y0 = match numbering.position {
                 NumberPosition::Footer => numbering.margin,
-                NumberPosition::Header => view_h - numbering.margin - numbering.height,
+                NumberPosition::Header => view.height - numbering.margin - numbering.height,
             };
             let y1 = y0 + numbering.height;
-            if x0 >= x1
-                || y0 < 0.0
-                || y1 > view_h
-                || ![l, b, r, t, w, h, view_w, view_h]
-                    .iter()
-                    .all(|n| n.is_finite())
-            {
+            if x0 >= x1 || y0 < 0.0 || y1 > view.height {
                 return Err(Error::Refused(
                     "numbering box does not fit the visible page",
                 ));
             }
-            let rectangle = match rotation {
-                0 => [l + x0, b + y0, l + x1, b + y1],
-                90 => [l + w - y1, b + x0, l + w - y0, b + x1],
-                180 => [l + w - x1, b + h - y1, l + w - x0, b + h - y0],
-                _ => [l + y0, b + h - x1, l + y1, b + h - x0],
-            };
+            let rectangle = view.to_user([x0, y0, x1, y1]);
+            let rotation = view.rotation;
             overlays.push((
                 TextOverlay {
                     page,
@@ -104,9 +75,72 @@ impl PdfDocument {
                     color: numbering.color,
                     alignment: numbering.alignment,
                 },
-                rotation as u16,
+                rotation,
             ));
         }
         self.add_text_overlay_batch(&overlays, font)
+    }
+}
+
+/// The visible (MediaBox ∩ CropBox) area of a page as the reader sees it,
+/// upright after a quarter-turn `/Rotate`.
+pub(super) struct ViewedPage {
+    left: f64,
+    bottom: f64,
+    user_width: f64,
+    user_height: f64,
+    pub rotation: u16,
+    /// Width and height as viewed.
+    pub width: f64,
+    pub height: f64,
+}
+impl ViewedPage {
+    pub fn new(page: &crate::PageInfo, feature: &'static str) -> Result<Self> {
+        let [l, b, r, t] = [
+            page.media_box[0].max(page.crop_box[0]),
+            page.media_box[1].max(page.crop_box[1]),
+            page.media_box[2].min(page.crop_box[2]),
+            page.media_box[3].min(page.crop_box[3]),
+        ]
+        .map(f64::from);
+        let (w, h) = (r - l, t - b);
+        let rotation = page.rotation.rem_euclid(360);
+        if !matches!(rotation, 0 | 90 | 180 | 270) {
+            return Err(Error::Refused(match feature {
+                "watermark" => "watermark requires quarter-turn page rotation",
+                _ => "numbering requires quarter-turn page rotation",
+            }));
+        }
+        if ![l, b, w, h].iter().all(|n| n.is_finite()) || w <= 0.0 || h <= 0.0 {
+            return Err(Error::Refused(match feature {
+                "watermark" => "watermark needs a non-empty visible page",
+                _ => "numbering box does not fit the visible page",
+            }));
+        }
+        let (width, height) = if matches!(rotation, 90 | 270) {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        Ok(Self {
+            left: l,
+            bottom: b,
+            user_width: w,
+            user_height: h,
+            rotation: rotation as u16,
+            width,
+            height,
+        })
+    }
+    /// Map a viewer-space rectangle (origin at the visible bottom-left) to
+    /// unrotated PDF user space.
+    pub fn to_user(&self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+        let (l, b, w, h) = (self.left, self.bottom, self.user_width, self.user_height);
+        match self.rotation {
+            0 => [l + x0, b + y0, l + x1, b + y1],
+            90 => [l + w - y1, b + x0, l + w - y0, b + x1],
+            180 => [l + w - x1, b + h - y1, l + w - x0, b + h - y0],
+            _ => [l + y0, b + h - x1, l + y1, b + h - x0],
+        }
     }
 }

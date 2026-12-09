@@ -128,6 +128,73 @@ pub(crate) fn render_png(
     )
 }
 
+/// Render selected pages into a new directory as `page-0001.png`, ... Pages
+/// are rendered into a hidden sibling directory first; the output directory
+/// appears only once every PNG has been written and verified.
+pub(crate) fn render_pngs(
+    input: &Path,
+    output_dir: &Path,
+    pages: Option<&str>,
+    scale: f32,
+    dry_run: bool,
+    password: Option<&str>,
+) -> Result<Value> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Error::Pages("scale must be finite and positive"));
+    }
+    if output_dir.symlink_metadata().is_ok() {
+        return Err(Error::OutputExists(output_dir.to_owned()));
+    }
+    let bytes = read_pdf_bytes(input)?;
+    let document = PdfDocument::from_bytes(&bytes, password)?;
+    if document.info()?.encrypted {
+        return Err(Error::Refused("encrypted rendering is not supported"));
+    }
+    let count = document.page_count();
+    let mut selected = match pages {
+        Some(range) => pdf_core::selection::parse_unique(range, count)?,
+        None => document.all_pages(),
+    };
+    selected.sort_unstable();
+    let width = count.to_string().len().max(4);
+    let parent = output_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = (!dry_run)
+        .then(|| tempfile::Builder::new().prefix(".render-pages-").tempdir_in(parent))
+        .transpose()?;
+    let mut files = Vec::with_capacity(selected.len());
+    for page in &selected {
+        let image =
+            pdf_render::render_page(&bytes, *page as usize - 1, scale).map_err(renderer_error)?;
+        let expected = image.width as usize * image.height as usize * 4;
+        if image.rgba.len() != expected || image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 255)
+        {
+            return Err(Error::Verification("renderer output is not opaque RGBA8"));
+        }
+        let name = format!("page-{page:0width$}.png");
+        if let Some(staging) = &staging {
+            save_png(&staging.path().join(&name), &image)?;
+        }
+        files.push(json!({"page": page, "file": name, "width": image.width, "height": image.height}));
+    }
+    if let Some(staging) = staging {
+        if output_dir.symlink_metadata().is_ok() {
+            return Err(Error::OutputExists(output_dir.to_owned()));
+        }
+        let staged = staging.keep();
+        if let Err(error) = std::fs::rename(&staged, output_dir) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(Error::Io(error));
+        }
+    }
+    Ok(json!({"operation": "render-pages", "scale": scale, "format": "png",
+        "pixel_format": "rgba8_opaque", "pages": files,
+        "output_dir": super::json_path(output_dir), "dry_run": dry_run,
+        "output_verified": !dry_run}))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

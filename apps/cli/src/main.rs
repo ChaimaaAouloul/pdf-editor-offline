@@ -224,6 +224,55 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Stamp centred text, optionally diagonal and translucent, on selected pages.
+    /// Adds new artwork only: it hides nothing and removes nothing.
+    Watermark {
+        input: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        text: String,
+        #[arg(long, help = "Unique page range, e.g. 1-5,8 (default: every page)")]
+        pages: Option<String>,
+        #[arg(long)]
+        font_file: PathBuf,
+        #[arg(long, default_value_t = 48.0)]
+        font_size: f64,
+        #[arg(long, num_args = 3, default_values = ["0.5", "0.5", "0.5"], value_names = ["R", "G", "B"])]
+        color: Vec<f64>,
+        #[arg(long, default_value_t = 0.25, help = "Opacity from just above 0 to 1 (opaque)")]
+        opacity: f64,
+        #[arg(long, help = "Run the text horizontally instead of corner to corner")]
+        horizontal: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Save an AES-256 password-protected copy. With --password-stdin, stdin
+    /// holds two lines: the user (open) password, then the owner password.
+    Protect {
+        input: PathBuf,
+        #[arg(long, help = "Readers may not print")]
+        no_print: bool,
+        #[arg(long, help = "Readers may not copy text or images")]
+        no_copy: bool,
+        #[arg(long, help = "Readers may not change pages or content")]
+        no_modify: bool,
+        #[arg(long, help = "Readers may not add notes or fill forms")]
+        no_annotate: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Save a copy without password protection; the current password is read
+    /// with --password-stdin.
+    Unprotect {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Remove supported metadata, attachment and action structures into a full-rewrite new copy.
     /// This is targeted sanitization, not text/image redaction or a privacy certificate.
     Sanitize {
@@ -410,6 +459,23 @@ enum Command {
         scale: f32,
         #[arg(short, long)]
         output: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Render selected pages (default: all) to PNG files in a new directory.
+    RenderPages {
+        input: PathBuf,
+        #[arg(long, help = "Unique page range, e.g. 1-5,8 (default: every page)")]
+        pages: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 1.0,
+            allow_hyphen_values = true,
+            help = "Pixels per PDF point"
+        )]
+        scale: f32,
+        #[arg(short, long, help = "Directory to create; must not exist")]
+        output_dir: PathBuf,
         #[arg(long)]
         dry_run: bool,
     },
@@ -904,6 +970,96 @@ fn run(cli: &Cli, password: Option<&str>) -> pdf_core::Result<Value> {
                 json!({"operation":"number-pages","numbering":numbering,"output":json_path(output),"dry_run":dry_run,"info":document.info()?,"existing_text_edited":false,"secure_erasure":false,"font_fallback":false}),
             )
         }
+        Command::Protect {
+            input,
+            no_print,
+            no_copy,
+            no_modify,
+            no_annotate,
+            output,
+            dry_run,
+        } => {
+            let passwords = password.ok_or(Error::Refused(
+                "protect reads the new passwords from --password-stdin",
+            ))?;
+            let (user, owner) = passwords.split_once('\n').ok_or(Error::Invalid(
+                "stdin needs two lines: user password, then owner password",
+            ))?;
+            let owner = owner.strip_suffix('\r').unwrap_or(owner);
+            let user = user.strip_suffix('\r').unwrap_or(user);
+            let document = PdfDocument::open(input, None)?;
+            let permissions = pdf_core::ProtectionPermissions {
+                print: !no_print,
+                copy: !no_copy,
+                modify: !no_modify,
+                annotate: !no_annotate,
+            };
+            if *dry_run {
+                document.protected_bytes(user, owner, permissions)?;
+            } else {
+                document.save_protected(output, user, owner, permissions)?;
+            }
+            Ok(
+                json!({"operation":"protect","encryption":"aes-256","permissions":permissions,"output":json_path(output),"dry_run":dry_run,"info":document.info()?}),
+            )
+        }
+        Command::Unprotect {
+            input,
+            output,
+            dry_run,
+        } => {
+            let password = password.ok_or(Error::Refused(
+                "unprotect reads the current password from --password-stdin",
+            ))?;
+            let document = PdfDocument::open(input, Some(password))?;
+            if *dry_run {
+                document.unprotected_bytes()?;
+            } else {
+                document.save_unprotected(output)?;
+            }
+            Ok(
+                json!({"operation":"unprotect","output":json_path(output),"dry_run":dry_run,"info":document.info()?}),
+            )
+        }
+        Command::Watermark {
+            input,
+            text,
+            pages,
+            font_file,
+            font_size,
+            color,
+            opacity,
+            horizontal,
+            output,
+            dry_run,
+        } => {
+            let font = pdf_core::read_input_bytes(font_file, 16 * 1024 * 1024)?;
+            let bytes = pdf_core::read_input_bytes(input, pdf_core::MAX_INPUT_BYTES - font.len())?;
+            let mut document = PdfDocument::from_bytes(&bytes, password)?;
+            let page_count = document.info()?.page_count;
+            let selected = match pages {
+                Some(range) => pdf_core::selection::parse_unique(range, page_count)?,
+                None => (1..=page_count as u32).collect(),
+            };
+            let watermark = pdf_core::Watermark {
+                pages: selected,
+                value: text.clone(),
+                size: *font_size,
+                color: color
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Invalid("watermark RGB needs three components"))?,
+                opacity: *opacity,
+                diagonal: !horizontal,
+            };
+            document.add_watermark(&watermark, &font)?;
+            if !dry_run {
+                document.save_new(output)?;
+            }
+            Ok(
+                json!({"operation":"watermark","watermark":watermark,"output":json_path(output),"dry_run":dry_run,"info":document.info()?,"existing_text_edited":false,"secure_erasure":false}),
+            )
+        }
         Command::AddTextOverlay {
             input,
             page,
@@ -1122,6 +1278,13 @@ fn run(cli: &Cli, password: Option<&str>) -> pdf_core::Result<Value> {
             output,
             dry_run,
         } => render::render_png(input, output, *page, *scale, *dry_run, password),
+        Command::RenderPages {
+            input,
+            pages,
+            scale,
+            output_dir,
+            dry_run,
+        } => render::render_pngs(input, output_dir, pages.as_deref(), *scale, *dry_run, password),
         Command::ImagesToPdf {
             inputs,
             output,
@@ -1326,7 +1489,8 @@ fn run(cli: &Cli, password: Option<&str>) -> pdf_core::Result<Value> {
         }
         Command::Capabilities => Ok(
             json!({ "runtime": "rust-native", "version": env!("CARGO_PKG_VERSION"), "migration_preview": true,
-            "commands": ["redact-images", "set-content-text-font", "redact-text", "verify-redaction", "number-pages", "list-image-instances", "replace-image", "add-image-overlay", "add-vector-overlay", "set-content-text-properties", "split", "add-text-overlay", "inspect-content-text", "replace-content-text", "info", "sanitize", "list-forms", "list-choices", "fill-button", "fill-text", "fill-choice", "metadata", "set-metadata", "remove-metadata", "inspect-security", "list-notes", "add-note", "edit-note", "remove-note", "extract-text", "render-page", "images-to-pdf", "rotate", "compress", "merge", "reverse", "reorder", "crop", "insert-blank", "extract-pages", "duplicate-pages", "delete-pages", "search", "compare", "capabilities", "completions"],
+            "commands": Cli::command().get_subcommands().map(|c| c.get_name().to_owned()).collect::<Vec<_>>(),
+            "watermarks":"new_centred_text_overlay_optional_diagonal_and_constant_opacity_not_redaction",
             "image_redaction":"whole_selected_source_bound_rgb_gray8_plain_flate_smask_assets_full_rewrite_gc_all_shared_uses_required_not_partial_pixel_or_general_privacy_verification",
             "text_redaction":"exact_ascii_standard_font_profile_full_rewrite_strict_actual_byte_verification_not_arbitrary_pdf_redaction",
             "vector_overlays":"new_rectangle_ellipse_line_bounded_polyline_and_multi_stroke_visual_signatures_with_stroke_fill_paint_alpha_not_redaction_or_cryptographic_signing",
